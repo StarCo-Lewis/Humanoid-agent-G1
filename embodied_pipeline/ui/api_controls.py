@@ -1,11 +1,12 @@
 """API settings and one-click planning; explicit click is required to start WSL."""
 import json
+import os
 import queue
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from . import api_planner, field_backend as backend
+from . import api_planner, field_backend as backend, ui_fonts
 from .v4_controls import V4Controls
 
 
@@ -18,19 +19,40 @@ class ApiPanel(V4Controls, ttk.Frame):
         self.key = tk.StringVar()
         self.model = tk.StringVar(value="qwen3.8-flash")
         self.url = tk.StringVar(value="https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.distro = tk.StringVar()
+        self.distro = tk.StringVar(value=os.environ.get("FIELD_WSL_DISTRO", "") if os.name == "nt" else "")
         self.state = tk.StringVar(value="未调用 API；密钥仅保留在内存，不写入任务或命令行")
+        if getattr(console, "task_workbench", False):
+            self.init_v4()
+            self.v4_execution.set("field_g1_619")
+            self.button = console.submit_button
+            ttk.Label(self, text="已知目标导航").grid(row=0, column=0, sticky="w")
+            ttk.Combobox(self, textvariable=self.v4_backend, state="readonly",
+                         values=("local", api_planner.PAID_PLANNER)).grid(row=0, column=1,
+                                                                         sticky="w")
+            for i, (label, var) in enumerate((
+                    ("Qwen 密钥（仅内存）", self.key), ("导航模型", self.model),
+                    ("规划 Python", console.python), ("同场景 overlay（可选）", self.overlay),
+                    ("overlay 起点 region_id", self.start_region)), 1):
+                ttk.Label(self, text=label).grid(row=i, column=0, sticky="w")
+                ttk.Entry(self, textvariable=var, width=62,
+                          show="*" if var is self.key else "").grid(row=i, column=1, sticky="ew")
+            self.columnconfigure(1, weight=1)
+            self.after(250, self.poll)
+            return
         self.build_v4()
         ttk.Label(self, text="V4 逐节点（默认本地）｜legacy 原规划/队列需显式选择",
-                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", pady=8)
+                  font=(ui_fonts.family(), 12, "bold")).pack(anchor="w", pady=8)
         for label, var, secret in (("API key", self.key, True), ("模型", self.model, False),
-                                   ("API Base URL", self.url, False), ("WSL 发行版（空白为默认）", self.distro, False)):
+                                   ("API Base URL", self.url, False),
+                                   ("WSL 发行版（Linux 必须留空）" if api_planner.NATIVE_LINUX
+                                    else "WSL 发行版（空白为默认）", self.distro, False)):
             row = ttk.Frame(self)
             row.pack(fill="x", pady=8)
             ttk.Label(row, text=label, width=30).pack(side="left")
             ttk.Entry(row, textvariable=var, show="*" if secret else "").pack(side="left", fill="x", expand=True)
-        ttk.Label(self, text="付费模式复用“连接 / 规划环境 / 反馈”页中的 WSL Python 路径。\n"
-            "V4 local 不调用模型；WSL Qwen 经确认后逐节点调用绑定、分解、局部绑定、导航技能匹配。\n"
+        host = api_planner.PLANNER_HOST
+        ttk.Label(self, text=f"付费模式复用“连接 / 规划环境 / 反馈”页中的规划 Python 路径（{host}）。\n"
+            f"V4 local 不调用模型；{api_planner.PAID_PLANNER} 经确认后逐节点调用绑定、分解、局部绑定、导航技能匹配。\n"
             "任务及场景内容会发送至填写的 API 地址；可能产生费用。自定义兼容服务/模型尚需验证。\n"
             "API 规划只生成提案，不会自动向狗发送；拔掉网线也能在有互联网时规划。", justify="left").pack(anchor="w", pady=12)
         row = ttk.Frame(self)
@@ -40,13 +62,18 @@ class ApiPanel(V4Controls, ttk.Frame):
         ttk.Button(row, text="清空窗口中的密钥", command=lambda: self.key.set("")).pack(side="left", padx=8)
         ttk.Label(self, textvariable=self.state, wraplength=1050).pack(anchor="w", pady=10)
         ttk.Label(self, text="V4 模型每阶段至多一次请求、全任务至多 80 次；超时/失败停止，不自动重试。\n"
-            "关闭窗口不能急停或保证停止 WSL 计费。legacy 保留原管线策略。\n"
+            f"关闭窗口不能急停或保证停止 {host} 中的计费请求。legacy 保留原管线策略。\n"
             "旧工程 JSON 可显式加载供原导航使用；V4 根摘要/模拟节点不能作为旧发送队列。", justify="left").pack(anchor="w", pady=8)
         self.after(250, self.poll)
 
-    def start(self, navigation_mode="single_goal"):
+    def start(self, navigation_mode="single_goal", v5_route=None):
+        hume = getattr(self.console, "hume_panel", None)
+        if hume is not None and hume.active():
+            raise ValueError("HUME/V5 搜索正在运行；先在“桌面观察”页结束或停止。")
         if self.engine.get() == "V4":
-            return self.start_v4(navigation_mode)
+            return self.start_v4(navigation_mode, v5_route=v5_route)
+        if v5_route is not None:
+            raise ValueError("V5 已知目标路由只能由 V4 节点循环执行。")
         c = self.console
         if self.busy or c.controls.active or c.controls.uncertain or c.controls.queue_running:
             raise ValueError("请先完成当前规划，或核对未决导航状态。")
@@ -56,7 +83,7 @@ class ApiPanel(V4Controls, ttk.Frame):
         command = api_planner.launch_command(c.python.get(), self.distro.get().strip())
         if not messagebox.askyesno("调用 API 规划，不执行机器人",
                 f"服务地址：{self.url.get()}\n模型：{self.model.get()}\n目标由指令和场景绑定确定，列表选择不作为约束。\n"
-                f"指令：{instruction}\n\n将启动本机 WSL，向上述服务发送任务和场景信息，可能计费。\n生成结果后仍需确认导航点与真实运动。继续？"):
+                f"指令：{instruction}\n\n将启动本机 {api_planner.PLANNER_HOST}，向上述服务发送任务和场景信息，可能计费。\n生成结果后仍需确认导航点与真实运动。继续？"):
             return
         folder = backend.create_task(c.scene, instruction, navigation_mode)
         c.navigation_mode.set(navigation_mode)
@@ -75,7 +102,7 @@ class ApiPanel(V4Controls, ttk.Frame):
         self.busy = True
         self.active_job = folder
         self.button.configure(state="disabled")
-        self.state.set("正在启动 WSL / API 规划；详细阶段请查看“详细日志”。")
+        self.state.set(f"正在启动 {api_planner.PLANNER_HOST} / API 规划；详细阶段请查看“详细日志”。")
         c.status.set("API 规划中；不会自动发送导航")
         secret = self.key.get()
         def worker():

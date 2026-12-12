@@ -116,6 +116,11 @@ class Evidence:
             (self.directory/'map.npz').write_bytes(grid.path.read_bytes())
 
     def consume(self, row, run_dir=None, record=True):
+        # Older field clients attached the last trip ID to idle disconnects.
+        # Keep the link event and break the trace without rewriting that trip.
+        if (row.get('type') == 'connection_lost' and row.get('request_id')
+                and (row.get('data') or {}).get('execution_state_unknown') is False):
+            row = dict(row, request_id=None)
         stamp = row.get('received_utc') or row.get('utc')
         try:
             received = row.get('received_utc')

@@ -11,8 +11,9 @@ from .._legacy import ROOT
 from ..execution.navigation_contract import read, sha
 
 DEFAULT_SCENE = ROOT / "outputs/real_scene_runs/d3_619_graph_20261022_094742_334872/scene"
+SAMPLE_SCENE = ROOT / "examples/synthetic_scene"
 if not DEFAULT_SCENE.is_dir():
-    DEFAULT_SCENE = ROOT / "examples/synthetic_scene"
+    DEFAULT_SCENE = SAMPLE_SCENE
 QUEUE = ROOT / "outputs/field_console_queue"
 
 
@@ -58,12 +59,13 @@ def wsl_path(path):
     raise ValueError("Use an absolute Windows or Linux path")
 
 
-def create_task(scene, instruction, navigation_mode="single_goal"):
-    instruction = instruction.strip()
-    if not instruction or len(instruction) > 8000:
+def create_task(scene, instruction, navigation_mode="single_goal", *, field_prompt=False):
+    if not field_prompt:
+        instruction = instruction.strip()
+    if not instruction.strip() or len(instruction) > 8000:
         raise ValueError("Enter an instruction between 1 and 8000 characters")
     # Keep the established English experimental input contract; no silent translation.
-    if re.search(r"[\u3400-\u9fff]", instruction):
+    if not field_prompt and re.search(r"[\u3400-\u9fff]", instruction):
         raise ValueError("Enter the task in English; this console does not silently translate instructions")
     if navigation_mode not in ("single_goal", "ordered_goals"):
         raise ValueError("Unsupported navigation mode")

@@ -28,8 +28,8 @@ def validate_job(record):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--embedding-python", type=Path, default=Path("/home/lewis/miniforge3/envs/skill_embed/bin/python"))
-    parser.add_argument("--embedding-model", type=Path, default=Path("/mnt/d/NebulaAI/models/skill_embedding_minilm_v1"))
+    parser.add_argument("--embedding-python", type=Path, default=Path("/usr/bin/python3"))
+    parser.add_argument("--embedding-model", type=Path, default=Path("/opt/models/skill_embedding_minilm_v1"))
     args = parser.parse_args(argv)
     if sys.platform != "linux":
         raise RuntimeError("Start this worker manually in the existing WSL planning environment")

@@ -288,3 +288,18 @@ work/
 !/outputs/llm_audit_v1/*.py
 !/outputs/scene_memory_v1/*.py
 !/outputs/vlm_full_scene_v1/*.py
+
+# Site-only assets, planner installs, local endpoints and capture receipts.
+/deps/
+/embodied_pipeline/ui/assets/navigation_619/
+/outputs/real_scene_runs/
+/field_control_state/
+*.local.env
+*.zip
+*.tar.gz
+*.bundle
+*.jpeg
+*.jpg
+*.token
+*.secret
+.DS_Store

@@ -61,8 +61,13 @@ def check(message, command):
 def wait(path, command, timeout):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if ((path.parent / "abandon.json").exists()
-                or (path.parents[3] / "v4_stop.json").exists()):
+        stop = path.parents[3] / "v4_stop.json"
+        if stop.exists():
+            record = files.read(stop)
+            if record.get("session_id") == command["task_id"] and record.get("reason"):
+                raise ValueError(record["reason"])
+            raise ValueError("Task stopped; no retry")
+        if (path.parent / "abandon.json").exists():
             raise ValueError("Operator abandoned node; no retry")
         if path.exists():
             return check(files.read(path), command)

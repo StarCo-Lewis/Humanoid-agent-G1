@@ -397,7 +397,7 @@ class G1Controller:
                                "source_action_id": source_action_id, "request_id": request_id,
                                "clearance_m": clearance_m, "clearance_source": clearance_source}}
 
-    def send_blockers(self, operator_confirmed, frame_confirmed):
+    def transport_blockers(self):
         out = []
         if not self.connected() or self.status is None:
             out.append("未完成只读握手")
@@ -410,6 +410,10 @@ class G1Controller:
             out.append("共享在途锁未释放：" + field_pending.describe(held))
         for name, detail in self.holds.items():
             out.append(f"需现场处理后解除：{name}（{detail.get('text', '')}）")
+        return out
+
+    def send_blockers(self, operator_confirmed, frame_confirmed):
+        out = self.transport_blockers()
         if operator_confirmed is not True:
             out.append("现场人员未确认遥控器/净空/环境与姿态")
         if frame_confirmed is not True:
@@ -417,10 +421,11 @@ class G1Controller:
         return out
 
     def send_once(self, candidate, operator_confirmed, frame_confirmed, approval):
-        """Send exactly one approved goal. `approval` is the dialog's explicit yes."""
+        """Send once with a node dialog or authorization from the current task command."""
         if approval is not True:
             raise ValueError("未获本次逐次批准；不发送。")
-        blockers = self.send_blockers(operator_confirmed, frame_confirmed)
+        blockers = (self.transport_blockers() if candidate.get("task_command_authorization")
+                    else self.send_blockers(operator_confirmed, frame_confirmed))
         if blockers:
             raise ValueError("；".join(blockers))
         key = goal_key(candidate["request"]["goal"])
@@ -456,9 +461,12 @@ class G1Controller:
             "map_extent_advisory": candidate.get("extent_advisory"),
             "shared_pending_lock": str(self.pending_path()),
             "operator_confirmed": True, "frame_confirmed": True,
-            "operator_confirmation_scope": "遥控器在手、周围净空、无人员/桌椅变动、姿态正常；"
-                                           "导航侧为 static_test，无动态避障",
-            "approval": "operator_dialog_single_use",
+            "frame_confirmation_source": ("registered_live_pose_and_bridge" if candidate.get("task_command_authorization")
+                                          else "operator"),
+            "operator_confirmation_scope": ("619 网线区本次任务直发" if candidate.get("task_command_authorization")
+                else "遥控器在手、周围净空、无人员/桌椅变动、姿态正常；导航侧为 static_test，无动态避障"),
+            "approval": "task_command" if candidate.get("task_command_authorization") else "operator_dialog_single_use",
+            "task_command_authorization": candidate.get("task_command_authorization"),
             "start_fields_zero_not_measured_not_used_for_relocalisation": True,
             "reference_point": "MID-360/FAST-LIO IMU; no body-reference conversion",
             "pos_tol_note": "0.05 只影响 result 验收标志；arrived 不代表满足 pos_tol",
@@ -574,6 +582,11 @@ class G1Controller:
             if row.get("ros_action_goal_uuid"):
                 self.action_goal_uuid = row["ros_action_goal_uuid"]
             verdict = classify(row)
+            if kind == "connection_lost":
+                self.status = self.report = None
+                if trip is None and not (row.get("data") or {}).get("execution_state_unknown"):
+                    verdict = {"code": "idle_disconnected", "terminal": False,
+                               "label": "网桥已断开，当前没有等待回执的目标。"}
             self.log.write({"type": "navigation_event", "trip": trip["trip"] if trip else None,
                             "transport": self.transport, "raw": row, "classification": verdict,
                             "ros_action_goal_uuid": self.action_goal_uuid})

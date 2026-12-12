@@ -16,6 +16,11 @@ from .field_backend import ROOT, read, sha, write, wsl_path
 from .field_worker import validate_job
 
 MAX_CONFIG_BYTES = 32768
+# Wording only: Windows plans through WSL; native Linux runs the same child locally.
+# The backend value is compared with "local" only, so either label selects paid mode.
+NATIVE_LINUX = sys.platform.startswith("linux")
+PLANNER_HOST = "本机 Python" if NATIVE_LINUX else "WSL"
+PAID_PLANNER = "Qwen (paid)" if NATIVE_LINUX else "WSL Qwen (paid)"
 
 
 def validate_api(model, base_url, key):

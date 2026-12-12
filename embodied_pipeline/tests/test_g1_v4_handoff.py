@@ -34,11 +34,14 @@ def tearDownModule():
     base.tearDownModule()
 
 
+@unittest.skipIf(files.DEFAULT_SCENE == files.SAMPLE_SCENE, "Requires the site-only 619 scene and grid")
 class Handoff(base.Base):
+    console_class = Console
     scene_folder = files.DEFAULT_SCENE
 
     def setUp(self):
         super().setUp()
+        self.stack.enter_context(patch("embodied_pipeline.ui.navigation_view.ROOT", self.root))
         self.stack.enter_context(patch.object(files, "ROOT", self.root))
         if self.scene_folder != files.DEFAULT_SCENE:
             self.app.load_scene(self.scene_folder)
@@ -53,9 +56,9 @@ class Handoff(base.Base):
             time.sleep(.02)
 
     def run_v4(self):
-        self.panel.v4_instruction.set(INSTRUCTION)
+        self.app.instruction.insert("1.0", "请先去按摩椅，然后去办公椅。")
         self.api.single_scope.set(True)
-        self.panel.run_v4()
+        self.app.submit_button.invoke()
         self.assertEqual(self.api.running_execution, "field_g1_619")
 
     def wait_node(self, number):
@@ -108,10 +111,107 @@ class TcpHandoffTests(Handoff):
             "elapsed": 9.0, "uncertainty": -1.0, "blocked_distance": -1.0,
             "blocked_bearing": 0.0}})
 
-    def test_floorboard_coordinates_prefilled_and_refreshed_without_sending(self):
-        self.panel.v4_instruction.set("Navigate to the floorboard (ID 119).")
+    def test_pause_approved_but_unsent_then_run_another_and_restore(self):
+        self.run_v4()
+        command = self.wait_node(1)
+        old = self.app.session
+        original = files.read(old / "v4_job.json")["original_instruction"]
+        self.approve()  # Approval exists; dispatch polls on the Tk thread.
+        self.assertFalse(self.bridge.navigates())
+        replacement_text = "Navigate to the office chair (ID 98)."
+        self.app.instruction.delete("1.0", "end")
+        self.app.instruction.insert("1.0", replacement_text)
+        self.app.pause_unsent()
+        self.assertIsNone(self.panel.v4)
+        self.assertEqual(files.read(old / "paused_task.json")["instruction"], original)
+        self.assertEqual(self.app.instruction.get("1.0", "end-1c"), replacement_text)
+        self.app.run_prompt()
+        replacement = self.app.session
+        new_command = self.wait_node(1)
+        self.assertNotEqual(command["command_id"], new_command["command_id"])
+        self.assertEqual(self.panel.v4["target"], 98)
+        self.assertFalse(self.bridge.navigates())
+        self.approve()
+        packet = self.sent(1)
+        self.assertEqual(packet["source_action_id"], new_command["command_id"])
+        with self.assertRaises(ValueError):
+            self.app.pause_unsent()
+        self.answer(packet, "goal_accepted")
+        self.result(packet, 4, True, "arrived")
+        self.until(lambda: (bridge.channel(replacement, new_command) / "awaiting_observation.json").exists())
+        self.observe(98)
+        self.summary()
+        self.app.restore_paused()
+        self.assertEqual(self.app.instruction.get("1.0", "end-1c"), original)
+        self.assertEqual(len(self.bridge.navigates()), 1)
+        self.until(lambda: (old / "v4_summary.json").exists())
+        self.assertFalse((bridge.channel(old, command) / "sent.json").exists())
+
+    def test_pick_revisit_and_continue_with_a_separate_authorization(self):
+        app = self.app
         self.api.single_scope.set(True)
-        self.panel.run_v4()
+        self.tk.deiconify()
+        app.pick_button.invoke()
+        self.tk.update()
+        app.filter.set("office chair")
+        # D3619 has overlapping boxes. Check a real click, including its selection detail.
+        item = next(k for k, oid in app.canvas_items.items() if oid == 5)
+        x1, y1, x2, y2 = app.canvas.coords(item)
+        app.canvas.event_generate("<Button-1>", x=round((x1+x2)/2), y=round((y1+y2)/2))
+        self.tk.update()
+        self.assertTrue(app.objects.selection())
+        self.assertIn("ID ", app.detail.get("1.0", "end"))
+        app.filter.set("")
+        for i, target in enumerate((5, 98, 5)):
+            app.objects.selection_set(str(target))
+            (app.append_button if i else app.picker_apply).invoke()
+        phrases = runner.parse_instruction(app.instruction.get("1.0", "end-1c"))
+        self.assertEqual(phrases, ["massage chair (ID 5)", "office chair (ID 98)",
+                                   "massage chair (ID 5)"])
+        self.assertIsNone(app.session)
+        self.assertFalse(self.bridge.navigates())
+        app.submit_button.invoke()
+        first = app.session
+
+        def verify_stop(number, node_number, oid):
+            command = self.wait_node(node_number)
+            self.assertEqual(self.panel.v4["target"], oid)
+            self.assertEqual(len(self.bridge.navigates()), number - 1)
+            self.approve()
+            packet = self.sent(number)
+            self.answer(packet, "goal_accepted")
+            self.result(packet, 4, True, "arrived")
+            self.until(lambda: (bridge.channel(app.session, command) /
+                                "awaiting_observation.json").exists())
+            app.refresh_visits()
+            self.assertEqual(app.visits.item(str(number), "values")[2], "等待独立到达观察")
+            self.observe(oid)
+            return command["command_id"]
+
+        commands = [verify_stop(i, i, oid) for i, oid in enumerate((5, 98, 5), 1)]
+        self.assertEqual(self.summary()["task_status"], "completed")
+        self.until(lambda: app.continue_button.instate(["!disabled"]))
+        app.objects.selection_set("98")
+        app.append_button.invoke()
+        self.assertEqual(runner.parse_instruction(app.instruction.get("1.0", "end-1c")),
+                         ["office chair (ID 98)"])
+        app.continue_button.invoke()
+        second = app.session
+        self.assertNotEqual(first, second)
+        commands.append(verify_stop(4, 1, 98))
+        self.assertEqual(len(set(commands)), 4)
+        self.assertEqual(self.summary()["task_status"], "completed")
+        app.refresh_visits()
+        self.assertEqual([app.visits.item(k, "values")[2] for k in app.visits.get_children()],
+                         [f"观察已确认 · ID {oid}" for oid in (5, 98, 5, 98)])
+        link = files.read(second / "visit_batch.json")
+        self.assertEqual((link["sequence_id"], link["previous_session_id"],
+                          link["first_visit_number"]), (first.name, first.name, 4))
+
+    def test_floorboard_coordinates_prefilled_and_refreshed_without_sending(self):
+        self.app.instruction.insert("1.0", "Navigate to the floorboard (ID 119).")
+        self.api.single_scope.set(True)
+        self.app.submit_button.invoke()
         self.wait_node(1)
         panel = self.panel
         self.assertEqual(panel.v4["target"], 119)
@@ -129,6 +229,47 @@ class TcpHandoffTests(Handoff):
         self.assertFalse(panel.inputs["gx"].get())
         self.assertIsNone(panel.v4["pose_source"])
         self.assertFalse(self.bridge.navigates())
+
+    def test_dwell_between_verified_visits(self):
+        self.api.single_scope.set(True)
+        self.app.instruction.insert("1.0", "Navigate to the wood plank (ID 328), wait for 10 seconds, then navigate to the sofa (ID 174).")
+        self.app.submit_button.invoke()
+        first = self.wait_node(1)
+        self.approve()
+        packet = self.sent(1)
+        self.result(packet, 4, True, "arrived")
+        directory = bridge.channel(self.app.session, first)
+        self.until(lambda: (directory / "awaiting_observation.json").exists())
+        self.observe(328)
+        started = time.monotonic()
+        self.until(lambda: (self.panel.v4 and self.panel.v4["command"]["node_id"] == "node_002")
+                   or (self.app.session / "v4_summary.json").is_file(), timeout=20)
+        summary = self.app.session / "v4_summary.json"
+        self.assertFalse(summary.is_file(), files.read(summary).get("stop") if summary.is_file() else "")
+        self.wait_node(2)
+        self.assertGreaterEqual(time.monotonic() - started, 9.9)
+        dwell = files.read(self.app.session / "dwell_after_001.json")
+        self.assertEqual(dwell["seconds"], 10)
+        self.assertEqual(len(self.bridge.navigates()), 1)
+        self.assertEqual(self.panel.v4["target"], 174)
+        second = dict(self.panel.v4["command"])
+        self.approve()
+        self.result(self.sent(2), 4, True, "arrived")
+        self.until(lambda: (bridge.channel(self.app.session, second) / "awaiting_observation.json").exists())
+        self.observe(174)
+        self.assertEqual(self.summary()["task_status"], "completed")
+        self.assertEqual([r["type"] for r in self.bridge.sent].count("hello"), 1)
+
+    def test_idle_bridge_reauthenticates_without_navigating(self):
+        replacement = base.FakeBridgeSocket(base.HELLO)
+        old = self.ctl.connection_id
+        with patch("socket.create_connection", return_value=replacement):
+            self.bridge.drop()
+            self.until(lambda: self.ctl.connection_id != old and (self.ctl.report or {}).get("send_ok"))
+            self.assertEqual([r["type"] for r in replacement.sent].count("hello"), 1)
+            self.assertEqual(replacement.navigates(), [])
+            self.panel.disconnect()
+            self.assertIsNone(self.panel.reconnect_endpoint)
 
     def test_two_nodes_each_approved_sent_once_and_observed(self):
         self.run_v4()
@@ -162,6 +303,9 @@ class TcpHandoffTests(Handoff):
             self.observe(oid)
         report = self.summary()
         self.assertEqual(report["task_status"], "completed", report.get("stop"))
+        self.assertEqual(report["task_instruction"], "请先去按摩椅，然后去办公椅。")
+        self.assertIn(report["task_instruction"], self.app.dialogue.history.get("1.0", "end"))
+        self.assertEqual(self.app.instruction.get("1.0", "end-1c"), "")
         self.assertEqual(len(report["attempts"]), 2)
         self.assertEqual(len(self.bridge.navigates()), 2)
         self.assertTrue(self.app.send_button.instate(["disabled"]))
@@ -176,6 +320,10 @@ class TcpHandoffTests(Handoff):
         self.result(packet, 6, False, "planning_failed")
         report = self.summary()
         self.assertNotEqual(report["task_status"], "completed")
+        self.app.refresh_visits()
+        self.assertFalse(self.app.can_continue())
+        with self.assertRaisesRegex(ValueError, "接续导航"):
+            self.app.run_prompt(continuation=True)
         self.assertEqual(len(report["attempts"]), 1)
         attempt = report["attempts"][0]
         self.assertEqual(attempt["result"]["conclusion"], "failure")

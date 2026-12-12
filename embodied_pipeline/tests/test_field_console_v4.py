@@ -17,7 +17,7 @@ import urllib.request
 from embodied_pipeline.ui import field_backend as files, v4_field_runner as runner
 from embodied_pipeline.ui import v4_field_bridge as bridge, api_planner, field_worker
 from embodied_pipeline.ui import navigation_controls as nav
-from embodied_pipeline.ui.field_console import Console
+from embodied_pipeline.ui.field_console import HistoricalConsole
 from embodied_pipeline.execution import navigation_contract as contract
 from embodied_pipeline.room_recursive import segment_planner_v3 as v3
 from embodied_pipeline.room_recursive.segment_model_backend_v3 import ModelBackend
@@ -240,7 +240,7 @@ class RealUiTests(Fixture):
         super().setUp()
         self.tk = tk.Tk()
         self.addCleanup(self.cleanup_tk)
-        self.app = Console(self.tk, self.scene["folder"])
+        self.app = HistoricalConsole(self.tk, self.scene["folder"])
         self.tk.withdraw()
         self.stack.enter_context(patch.object(nav, "ROOT", self.root))
         self.stack.enter_context(patch.object(nav, "PENDING", self.root / "pending.json"))

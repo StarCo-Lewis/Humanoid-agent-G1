@@ -19,9 +19,10 @@ import time
 from .._legacy import ROOT
 from ..execution import g1_619_call as g1
 from ..execution.navigation_contract import node_navigation_steps
-from ..execution.navigation_free_space import free_approach, preview_approach, scene_grid
+from ..execution.navigation_free_space import free_approach, preview_approach, scene_grid, validate_endpoint
 from . import navigation_controls as nav
 from . import field_backend as files, v4_field_bridge as bridge, v4_field_runner as runner
+from . import api_planner
 from .v4_controls import scope_summary
 
 LOG_PARENT = ROOT / "outputs/real_scene_runs"
@@ -31,7 +32,7 @@ TRANSPORT_LABELS = {"TCP 网桥": "tcp", "ROS2 直连": "ros2"}
 G1_EXECUTION = bridge.G1FieldExecutor.mode
 POSE_KEYS = (("gx", "g_x", "x"), ("gy", "g_y", "y"), ("gyaw", "g_yaw", "yaw"))
 OPERATOR_TEXT = ("现场人员确认：遥控器在手、周围净空、无人员/桌椅变动、机器人姿态正常，"
-                 "允许本次单目标（导航侧 static_test 无动态避障；有变化先停下问人）")
+                 "允许本次单目标（已核对导航端避障模式；static_test 会忽略实时障碍）")
 FRAME_TEXT = "导航侧确认：619 地图与 IMU 参考点一致（LiveBEV READY、ICP≥0.99 等由导航侧自检）"
 
 
@@ -39,6 +40,7 @@ class G1Panel(ttk.Frame):
     def __init__(self, parent, console, controller=None):
         super().__init__(parent, padding=12)
         self.console = console
+        self.node_only = getattr(console, "task_workbench", False)
         # Resolve nav.PENDING at use time: the one lock shared with legacy/V4.
         self.ctl = controller or g1.G1Controller(LOG_PARENT, ROS2_RUNTIME,
                                                  pending_path=lambda: nav.PENDING)
@@ -58,9 +60,13 @@ class G1Panel(ttk.Frame):
         self.decision = tk.StringVar(value="")
         self.hold_text = tk.StringVar(value="")
         self.log_text = tk.StringVar(value="日志：首次连接时在新目录创建")
+        self.reconnect_endpoint = None
+        self.retry_at = None
+        self.retry_delay = 1
+        self.was_authenticated = False
         self.v4 = None  # Current bound V4 node (field_g1_619 only).
         self.v4_instruction = tk.StringVar()
-        self.v4_text = tk.StringVar(value="未绑定 V4 节点：本页按单独数值目标使用。")
+        self.v4_text = tk.StringVar(value="等待任务的当前导航节点。")
         self.v4_scope = tk.StringVar()
         self.v4_start = {k: tk.StringVar() for k in ("x", "y", "yaw")}
         self.live_state = "unsupported"
@@ -85,11 +91,22 @@ class G1Panel(ttk.Frame):
         self.after(200, self.poll)
 
     def build(self):
-        ttk.Label(self, text="619 G1 单次数值目标（桌前站位 X/Y/yaw）｜可单独使用，或接 V4 当前节点；"
-                  "无默认目标｜每次批准只发一次、不自动重发｜arrived 只交回任务层",
-                  foreground="#8a4b0f", wraplength=980).pack(fill="x", pady=(0, 8))
-        self.build_v4_section()
-        conn = ttk.LabelFrame(self, text="1 · 只读握手（坐标标识必须是 619 全标识；803 可能同 IP）", padding=8)
+        body = self
+        if self.node_only:
+            canvas = tk.Canvas(self, highlightthickness=0)
+            scroll = ttk.Scrollbar(self, command=canvas.yview)
+            across = ttk.Scrollbar(self, orient="horizontal", command=canvas.xview)
+            canvas.configure(yscrollcommand=scroll.set, xscrollcommand=across.set)
+            across.pack(side="bottom", fill="x")
+            scroll.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            body = ttk.Frame(canvas)
+            window = canvas.create_window(0, 0, anchor="nw", window=body)
+            body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+            canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
+                window, width=max(e.width, body.winfo_reqwidth())))
+        self.build_v4_section(body)
+        conn = ttk.LabelFrame(body, text="1 · 只读握手（坐标标识必须是 619 全标识；803 可能同 IP）", padding=8)
         conn.pack(fill="x")
         row = ttk.Frame(conn)
         row.pack(fill="x")
@@ -110,7 +127,7 @@ class G1Panel(ttk.Frame):
         self.disconnect_button.pack(side="left")
         ttk.Label(conn, textvariable=self.handshake, wraplength=980).pack(fill="x", pady=(6, 0))
 
-        goal = ttk.LabelFrame(self, text="2 · 目标与现场确认（米/弧度，IMU 参考点；s_* 固定 0，仅记录不重置定位）",
+        goal = ttk.LabelFrame(body, text="2 · 目标与现场确认（米/弧度，IMU 参考点；s_* 固定 0，仅记录不重置定位）",
                               padding=8)
         goal.pack(fill="x", pady=8)
         grid = ttk.Frame(goal)
@@ -126,6 +143,8 @@ class G1Panel(ttk.Frame):
             entry = ttk.Entry(grid, textvariable=self.inputs[key], width=width)
             entry.grid(row=i // 3, column=(i % 3) * 2 + 1, sticky="w", padx=(0, 14), pady=2)
             self.entries[key] = entry
+            if self.node_only and key == "source_action_id":
+                entry.configure(state="readonly")
         ttk.Checkbutton(goal, text=OPERATOR_TEXT, variable=self.operator_ok).pack(anchor="w", pady=(6, 0))
         ttk.Checkbutton(goal, text=FRAME_TEXT, variable=self.frame_ok).pack(anchor="w")
         actions = ttk.Frame(goal)
@@ -137,7 +156,7 @@ class G1Panel(ttk.Frame):
                                         command=lambda: self.guard(self.ctl.cancel))
         self.cancel_button.pack(side="left", padx=8)
 
-        result = ttk.LabelFrame(self, text="3 · 终态与 Agent 下一步", padding=8)
+        result = ttk.LabelFrame(body, text="3 · 终态与 Agent 下一步", padding=8)
         result.pack(fill="x")
         ttk.Label(result, textvariable=self.outcome, wraplength=980).pack(fill="x")
         ttk.Label(result, textvariable=self.decision, wraplength=980, foreground="#17253e").pack(fill="x")
@@ -156,30 +175,32 @@ class G1Panel(ttk.Frame):
         self.next_button = ttk.Button(step, text="记录下一步与时间", state="disabled",
                                       command=lambda: self.guard(self.record_next))
         self.next_button.pack(side="left")
-        ttk.Label(self, textvariable=self.log_text, foreground="#475569").pack(fill="x", pady=(8, 0))
+        ttk.Label(body, textvariable=self.log_text, foreground="#475569").pack(fill="x", pady=(8, 0))
 
-    def build_v4_section(self):
+    def build_v4_section(self, body):
         api = self.console.api
-        box = ttk.LabelFrame(self, text="0 · Agent 规划（V4）→ 当前节点到本页单发 → 回执 → 独立观察 → 下一节点",
+        box = ttk.LabelFrame(body, text="当前节点 · 站位与到达观察",
                              padding=8)
         box.pack(fill="x", pady=(0, 8))
-        row = ttk.Frame(box)
-        row.pack(fill="x")
-        ttk.Label(row, text="英文任务").pack(side="left")
-        ttk.Entry(row, textvariable=self.v4_instruction, width=58).pack(side="left", padx=4)
-        ttk.Label(row, text="规划").pack(side="left")
-        ttk.Combobox(row, textvariable=api.v4_backend, values=("local", "WSL Qwen (paid)"),
-                     state="readonly", width=16).pack(side="left", padx=4)
-        self.v4_run_button = ttk.Button(row, text="运行 V4（本页逐节点执行）",
-                                        command=lambda: self.guard(self.run_v4))
-        self.v4_run_button.pack(side="left")
-        row = ttk.Frame(box)
-        row.pack(fill="x")
-        ttk.Checkbutton(row, variable=api.single_scope,
-                        text="无房间索引：我声明按单区导航（非实测房间/净空）").pack(side="left")
-        ttk.Label(row, textvariable=self.v4_scope, foreground="#475569").pack(side="left", padx=8)
-        ttk.Label(box, text="跨房间 overlay/声明起点、WSL Qwen 密钥在“规划 / V4”页填写；"
-                  "D3619 实景无房间索引，不会自动当作房间。", foreground="#475569").pack(anchor="w")
+        if not self.node_only:
+            row = ttk.Frame(box)
+            row.pack(fill="x")
+            ttk.Label(row, text="英文任务").pack(side="left")
+            ttk.Entry(row, textvariable=self.v4_instruction, width=58).pack(side="left", padx=4)
+            ttk.Label(row, text="规划").pack(side="left")
+            ttk.Combobox(row, textvariable=api.v4_backend,
+                         values=("local", api_planner.PAID_PLANNER),
+                         state="readonly", width=16).pack(side="left", padx=4)
+            self.v4_run_button = ttk.Button(row, text="运行 V4（本页逐节点执行）",
+                                            command=lambda: self.guard(self.run_v4))
+            self.v4_run_button.pack(side="left")
+            row = ttk.Frame(box)
+            row.pack(fill="x")
+            ttk.Checkbutton(row, variable=api.single_scope,
+                            text="无房间索引：我声明按单区导航（非实测房间/净空）").pack(side="left")
+            ttk.Label(row, textvariable=self.v4_scope, foreground="#475569").pack(side="left", padx=8)
+            ttk.Label(box, text="跨房间 overlay/声明起点、Qwen 密钥在“规划 / V4”页填写；"
+                      "D3619 实景无房间索引，不会自动当作房间。", foreground="#475569").pack(anchor="w")
         ttk.Label(box, textvariable=self.v4_text, wraplength=980, foreground="#17253e").pack(
             fill="x", pady=(4, 0))
         row = ttk.Frame(box)
@@ -235,16 +256,26 @@ class G1Panel(ttk.Frame):
         # Any edit invalidates the on-site confirmations for this request.
         self.operator_ok.set(False)
         self.frame_ok.set(False)
+        view = getattr(self.console, "run_view", None)
+        if view is not None:
+            view.refresh_candidate()
         if _ and self.v4:
             # Do not replace a target/clearance the operator has started editing.
             self.v4["awaiting_first_live_goal"] = False
 
     def connect(self):
+        scene = getattr(self.console, "scene", None) or {}
+        if self.node_only and scene.get("metadata", {}).get("scene_id") == "synthetic_demo_not_for_robot":
+            raise ValueError("当前为合成示例，不能连接真机。请先加载已配准的现场场景。")
         other = getattr(self.console, "controls", None)
         if other is not None and (other.active or (other.client and not other.client.closed.is_set())):
             raise ValueError("导航点映射/控制页已有连接或活动任务；先断开，避免两路同时控制。")
         mode = TRANSPORT_LABELS[self.transport.get()]
-        self.ctl.connect(mode, self.host.get(), self.port.get(), self.token.get())
+        endpoint = (mode, self.host.get(), self.port.get(), self.token.get())
+        self.ctl.connect(*endpoint)
+        self.reconnect_endpoint = endpoint if mode == "tcp" and self.node_only else None
+        self.retry_at = None
+        self.was_authenticated = False
         self.update_localization({}, connected=False)
         self.token.set("")  # Do not keep the secret in the widget after use.
         self.handshake.set("正在只读握手（" + self.transport.get() + "），不发送目标…")
@@ -255,12 +286,14 @@ class G1Panel(ttk.Frame):
                 "断开不等于停止", "仍在等待终态。断开会请求取消但不保证停止，请用遥控器。确认断开？",
                 parent=self):
             return
+        self.reconnect_endpoint = self.retry_at = None
+        self.was_authenticated = False
         self.ctl.disconnect()
 
     def send(self):
         if self.v4 is not None:
             return self.approve_v4()
-        if self.v4_owns_page():
+        if self.node_only or self.v4_owns_page():
             raise ValueError("V4 现场任务（field_g1_619）正在运行：本页只发送已绑定的当前节点，"
                              "节点未就绪前不能单独发送。")
         values = {k: v.get() for k, v in self.inputs.items()}
@@ -299,7 +332,10 @@ class G1Panel(ttk.Frame):
     # -- V4 node hand-off ---------------------------------------------------------
     def v4_owns_page(self):
         api = self.console.api
-        return bool(api.busy and api.running_execution == G1_EXECUTION)
+        hume = getattr(self.console, "hume_panel", None)
+        # A HUME search owns the page between its rounds too: no unbound second send path.
+        return bool((api.busy and api.running_execution == G1_EXECUTION)
+                    or (hume is not None and hume.active()))
 
     def run_v4(self):
         api = self.console.api
@@ -317,7 +353,7 @@ class G1Panel(ttk.Frame):
         """Bind the current V4 node; nothing is approved or sent here."""
         command = node["command"]
         try:
-            self.v4_source_check(folder)
+            job = self.v4_source_check(folder)
             step = node_navigation_steps(node)[0]
             target = step["arguments"]["target"]["element_id"]
             scene_node = next(n for n in self.console.scene["nodes"] if n["id"] == target)
@@ -331,6 +367,15 @@ class G1Panel(ttk.Frame):
                    "segment": command.get("segment", {}).get("kind"),
                    "candidate": None, "config": None, "request_id": None,
                    "terminal_published": False, "pose_source": None}
+        self.v4["cable_task_id"] = job.get("cable_task_id")
+        point_path = folder / "hume_observation_point.json"
+        if point_path.is_file():
+            point = files.read(point_path)
+            if point["anchor_id"] != target or point["scene_sha256"] != self.console.scene["graph_hash"]:
+                bridge.abandon(folder, command)
+                raise ValueError("补拍观察点与当前桌面或场景不匹配。")
+            self.v4["observation_point"] = point
+        self.display_visit("bound")
         for key in ("gx", "gy", "gyaw", "request_id", "clearance_m", "clearance_source"):
             self.inputs[key].set("")
         self.inputs["source_action_id"].set(command["command_id"])
@@ -348,12 +393,29 @@ class G1Panel(ttk.Frame):
             self.v4["awaiting_first_live_goal"] = True
         else:
             self.outcome.set("等待首次有效定位后回填本节点的目标站位。")
+        if self.v4["cable_task_id"]:
+            try:
+                self.check_cable_ready(self.v4["cable_task_id"])
+                self.v4_map_candidate()
+                self.inputs["clearance_m"].set(str(g1.MIN_CLEARANCE_M))
+                self.inputs["clearance_source"].set("619 静态栅格占地检查与目标包围框间距")
+                self.approve_v4()
+            except Exception as exc:
+                self.console.api.abandon_node(str(exc))
+                self.outcome.set("网线区选点停止：" + str(exc))
+                self.console.log(self.outcome.get())
         try:
             self.console.tabs.select(self)
         except Exception:
             pass
 
+    def display_visit(self, kind, row=None, verdict=None):
+        view = getattr(self.console, "run_view", None)
+        if view is not None and self.v4 is not None:
+            view.event(kind, self.v4, row, verdict)
+
     def unbind_v4(self):
+        self.display_visit("unbound")
         had_node = self.v4 is not None
         if self.v4 is not None and self.inputs["source_action_id"].get() == self.v4["command"]["command_id"]:
             self.inputs["source_action_id"].set("")
@@ -364,8 +426,8 @@ class G1Panel(ttk.Frame):
                     var.set("")
             for key in ("gx", "gy", "gyaw", "clearance_m", "clearance_source"):
                 self.inputs[key].set("")
-        self.entries["source_action_id"].configure(state="normal")
-        self.v4_text.set("未绑定 V4 节点：本页按单独数值目标使用。")
+        self.entries["source_action_id"].configure(state="readonly" if self.node_only else "normal")
+        self.v4_text.set("等待任务的当前导航节点。" if self.node_only else "未绑定 V4 节点：本页按单独数值目标使用。")
 
     def v4_source_check(self, folder):
         """The bound V4 source must be the D3619 619-frame scene, byte-identical to the job."""
@@ -419,10 +481,43 @@ class G1Panel(ttk.Frame):
         except (ValueError, OSError, KeyError) as exc:
             self.outcome.set("无法自动填入目标站位：" + str(exc))
 
+    def check_cable_ready(self, task_id=None):
+        from . import cable_area_619 as area
+        if task_id:
+            authorization = self.console.cable_authorization
+            if not authorization or authorization[0] != task_id:
+                raise ValueError("当前任务的网线区直发授权已失效，请重新下达任务。")
+            if authorization[1] != self.ctl.connection_id:
+                raise ValueError("网桥连接已切换，原连接的直发授权已失效。请核对定位后重新下达任务。")
+        blockers = self.ctl.transport_blockers()
+        if blockers:
+            raise ValueError("；".join(blockers))
+        if self.live_state != "ready" or not self.localization_allows_goal() or self.live_values is None:
+            raise ValueError("网线区直发需要新鲜的 619 实测位姿。")
+        if not area.contains(*self.live_values[:2], area.space.FOOTPRINT_RADIUS_M):
+            raise ValueError("当前定位在网线区允许站位范围外。")
+
     def v4_map_candidate(self, *, preview=False):
         v = self.require_unapproved_v4()
         if not self.localization_allows_goal():
             raise ValueError("请等待有效定位后再重算目标。")
+        point = v.get("observation_point")
+        if v.get("cable_task_id"):
+            from . import cable_area_619 as area
+            grid = area.checked_grid(self.console.scene)
+            node = next(n for n in self.console.scene["nodes"] if n["id"] == v["target"])
+            value = (dict(zip(("x", "y", "yaw"), point["expected_pose_xy_yaw"])) if point
+                     else area.stand(node, grid, self.live_values))
+            area.check_station(node, value, grid)
+            self.fill_pose(value, {"kind": "cable_area_calibrated" if point else "cable_area_bbox",
+                                   "bounds_xy": area.BOUNDS, "target_element_id": v["target"]})
+            return
+        if point:
+            value = dict(zip(("x", "y", "yaw"), point["expected_pose_xy_yaw"]))
+            validate_endpoint(scene_grid(self.console.scene), value)
+            self.fill_pose(value, {"kind": "补拍观察点 " + point["viewpoint_id"],
+                                   "viewpoint_id": point["viewpoint_id"], "target_element_id": v["target"]})
+            return
         node = next(n for n in self.console.scene["nodes"] if n["id"] == v["target"])
         # 619 initial value, deliberately not the legacy mapping page's 0.4 m default.
         standoff = g1.MIN_CLEARANCE_M
@@ -469,12 +564,23 @@ class G1Panel(ttk.Frame):
             raise ValueError("等待 LiveBEV 返回新鲜、已配准的机器人位姿。")
         self.v4_source_check(v["folder"])
         candidate = self.v4_candidate()
-        blockers = self.ctl.send_blockers(self.operator_ok.get(), self.frame_ok.get())
+        direct = v.get("cable_task_id")
+        if direct:
+            self.check_cable_ready(direct)
+            candidate["clearance"]["basis"] = "static_grid_and_target_bbox"
+            candidate["task_command_authorization"] = direct
+        blockers = [] if direct else self.ctl.send_blockers(self.operator_ok.get(), self.frame_ok.get())
         if blockers:
             raise ValueError("；".join(blockers))
         if not candidate["request_id"]:
             candidate = {**candidate, "request_id": str(uuid.uuid4())}  # Bound by approval.
         goal = candidate["request"]["goal"]
+        point = v.get("observation_point")
+        if point:
+            position = [goal[k] for k in ("g_x", "g_y", "g_yaw")]
+            if position != list(point["expected_pose_xy_yaw"]):
+                raise ValueError("补拍目标须与本轮选定的观察点一致，请重新填入该观察点。")
+            validate_endpoint(scene_grid(self.console.scene), dict(zip(("x", "y", "yaw"), position)))
         source = v["pose_source"]
         if not source or any(source["values"][f] != goal[f] for _, f, _ in POSE_KEYS):
             source = {"kind": "operator_entered_after_site_confirmation"}
@@ -485,20 +591,25 @@ class G1Panel(ttk.Frame):
                   "request_id": candidate["request_id"], "clearance": candidate["clearance"],
                   "pose_source": source, "operator_confirmed": True, "frame_confirmed": True,
                   "transport": self.ctl.transport, "client_connection_id": self.ctl.connection_id}
+        if direct:
+            config["task_command_authorization"] = direct
         text = (f"批准 V4 节点 {command['node_id']}（目标 ID {v['target']} {v['label']}）单发：\n"
                 f"g_x={goal['g_x']}  g_y={goal['g_y']}  g_yaw={goal['g_yaw']} rad\n"
                 f"站位来源：{source['kind']}\n"
                 f"source_action_id={command['command_id']}\nrequest_id={candidate['request_id']}\n"
                 f"净空 {candidate['clearance']['clearance_m']} m（{candidate['clearance']['source']}）\n"
                 "只发一次，不自动重发；终态后需独立现场观察才推进 V4。确认现场许可？")
-        if messagebox.askyesno("619 G1 · V4 节点逐次批准", text, parent=self) is not True:
+        if not direct and messagebox.askyesno("619 G1 · V4 节点逐次批准", text, parent=self) is not True:
             raise ValueError("未获本次逐次批准；不发送。")
+        if v is not self.v4 or self.console.api.active_job != v["folder"]:
+            raise ValueError("任务已切换，旧节点的批准已失效。")
         self.console.api.approve_node(config)
         v["candidate"], v["config"] = candidate, config
         self.ctl.ensure_log().write({"type": "v4_node_approved", "command_id": command["command_id"],
                                      "node_id": command["node_id"], "task_id": command["task_id"],
                                      "target_element_id": v["target"], "request_id": candidate["request_id"],
-                                     "pose_source": source, "approval": "operator_dialog_single_use"})
+                                     "pose_source": source, "approval": "task_command" if direct else "operator_dialog_single_use",
+                                     "task_command_authorization": direct})
         self.outcome.set("已批准当前 V4 节点，等待 V4 派发门后单发；不允许再次批准。")
 
     def dispatch_v4(self):
@@ -508,12 +619,27 @@ class G1Panel(ttk.Frame):
             raise ValueError("No approved, unsent G1 V4 node")
         candidate = v["candidate"]
         if not self.localization_allows_goal():
+            if (v.get("cable_task_id") and self.ctl.connected()
+                    and self.console.cable_authorization == (v["cable_task_id"], self.ctl.connection_id)):
+                bridge.ensure_live(v["folder"], v["command"])
+                deadline = v.setdefault("pose_wait_until", time.monotonic() + 3)
+                if time.monotonic() < deadline:
+                    self.outcome.set("等待当前连接的新鲜定位；目标尚未发送。")
+                    return
             raise ValueError("LiveBEV 位姿已过期或发生变化，请重新检查。")
         current = {k: self.inputs[k].get() for k in candidate["raw_inputs"]}
         if current != candidate["raw_inputs"]:
             changed = [key for key in current if current[key] != candidate["raw_inputs"][key]]
             raise ValueError("批准后输入发生变化：" + "、".join(changed))
-        if not self.operator_ok.get() or not self.frame_ok.get():
+        direct = v.get("cable_task_id")
+        if direct:
+            from . import cable_area_619 as area
+            self.check_cable_ready(direct)
+            node = next(n for n in self.console.scene["nodes"] if n["id"] == v["target"])
+            goal = candidate["request"]["goal"]
+            area.check_station(node, {name: goal[key] for _, key, name in POSE_KEYS},
+                               area.checked_grid(self.console.scene))
+        elif not self.operator_ok.get() or not self.frame_ok.get():
             raise ValueError(f"派发时现场确认状态已变化：人员确认={self.operator_ok.get()}，"
                              f"导航侧确认={self.frame_ok.get()}")
         api = self.console.api
@@ -533,7 +659,9 @@ class G1Panel(ttk.Frame):
                     dispatch_attempted="uncertain" if self.ctl.trip is not None else False))
             raise
         v["request_id"] = rid
-        api.node_sent(rid)
+        goal = candidate["request"]["goal"]
+        api.node_sent(rid, approved_pose=[goal[k] for k in ("g_x", "g_y", "g_yaw")])
+        self.display_visit("sent")
         for key in ("gx", "gy", "gyaw", "request_id", "clearance_m", "clearance_source"):
             self.inputs[key].set("")
         self.inputs_changed()
@@ -681,7 +809,13 @@ class G1Panel(ttk.Frame):
             applied = self.ctl.pump()
             for row, verdict in applied:
                 kind = row.get("type")
+                if kind not in ("hello", "status", "connect_failed"):
+                    self.display_visit(kind, row, verdict)
                 if kind in ("hello", "status"):
+                    if kind == "hello":
+                        self.was_authenticated = True
+                        self.retry_delay = 1
+                        self.retry_at = None
                     self.show_status(row)
                 elif kind == "connect_failed":
                     self.update_localization({}, connected=False)
@@ -692,6 +826,7 @@ class G1Panel(ttk.Frame):
                                      f" remaining_yaw={data.get('remaining_yaw')}（反馈不代表结束）")
                 else:
                     if kind == "connection_lost":
+                        self.handshake.set("连接已断开：" + str(row.get("data", {}).get("reason", "")))
                         self.update_localization({}, connected=False)
                     self.outcome.set(f"{kind}：{verdict.get('label')}")
                     if kind not in ("status",):
@@ -703,6 +838,15 @@ class G1Panel(ttk.Frame):
                     decision = self.ctl.last_terminal["host_decision"]
                     self.decision.set("宿主决策：" + decision["text"] + "；请记录 Agent 下一步。")
             self.forward_v4_terminal(applied)
+            if self.reconnect_endpoint and self.was_authenticated and not self.ctl.connected():
+                if self.retry_at is None:
+                    self.retry_at = time.monotonic() + self.retry_delay
+                    self.handshake.set("连接中断，等待自动恢复只读握手。")
+                elif time.monotonic() >= self.retry_at and self.ctl.trip is None:
+                    self.retry_at = None
+                    self.retry_delay = min(30, self.retry_delay * 2)
+                    self.ctl.connect(*self.reconnect_endpoint)
+                    self.handshake.set("正在自动恢复原网桥连接；仅握手。")
             holds = self.ctl.holds
             self.hold_text.set("停止条件（需现场处理后解除）：" + "；".join(
                 f"{k}：{v.get('text')}" for k, v in holds.items()) if holds else "")
@@ -714,7 +858,7 @@ class G1Panel(ttk.Frame):
             ready = online and not self.ctl.send_blockers(self.operator_ok.get(), self.frame_ok.get())
             if self.v4 is not None:
                 ready = ready and self.v4["config"] is None and self.localization_allows_goal()
-            elif self.v4_owns_page():
+            elif self.node_only or self.v4_owns_page():
                 ready = False
             self.send_button.configure(state="normal" if ready else "disabled")
             self.send_button.configure(text="批准当前 V4 节点（单发）" if self.v4 else "批准并发送一次")
@@ -725,11 +869,12 @@ class G1Panel(ttk.Frame):
             for button in (self.v4_observe_button, self.v4_uncertain_button):
                 button.configure(state="normal" if awaiting else "disabled")
             self.v4_stop_button.configure(state="normal" if self.v4_owns_page() else "disabled")
-            self.v4_run_button.configure(state="disabled" if self.console.api.busy else "normal")
+            if not self.node_only:
+                self.v4_run_button.configure(state="disabled" if self.console.api.busy else "normal")
             self.v4_scope.set(scope_summary(self.console.api))
             self.cancel_button.configure(state="normal" if online and self.ctl.trip else "disabled")
             self.connect_button.configure(state="disabled" if online else "normal")
-            self.disconnect_button.configure(state="normal" if online else "disabled")
+            self.disconnect_button.configure(state="normal" if online or self.retry_at is not None else "disabled")
             self.resolve_button.configure(state="normal" if holds else "disabled")
             self.next_button.configure(state="normal" if self.ctl.last_terminal else "disabled")
             self.token_entry.configure(state="normal" if self.transport.get() == "TCP 网桥" else "disabled")

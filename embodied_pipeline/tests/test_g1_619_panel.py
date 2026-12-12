@@ -5,6 +5,7 @@ TCP: the real NavigationClient talks to an in-memory socket (hello/status/events
 ROS2: the real Ros2NavigationClient + BridgeCore with a fake ROS driver.
 """
 from contextlib import ExitStack
+import gc
 import json
 import math
 import os
@@ -24,7 +25,7 @@ from embodied_pipeline.execution.ros2_client import Ros2NavigationClient
 from embodied_pipeline.execution.tcp_protocol import FIELD_LIMITS, PROTOCOL, encode
 from embodied_pipeline.ui import field_backend, g1_619_panel as g1panel
 from embodied_pipeline.ui import navigation_controls as nav
-from embodied_pipeline.ui.field_console import Console, main
+from embodied_pipeline.ui.field_console import Console, HistoricalConsole, main
 
 GUARDS = ExitStack()
 TOKEN = "t0ken-for-offline-tests-only-xyz"  # >= 24 chars, must never be logged
@@ -96,7 +97,12 @@ class FakeBridgeSocket:
 
 
 class Base(unittest.TestCase):
+    console_class = HistoricalConsole  # Standalone numeric and cross-client interlock regressions.
+
     def setUp(self):
+        # Previous fixtures can leave cycles of Tk widgets. Collect on Tk's owner
+        # thread before a navigation-worker allocation can trigger their finalizers.
+        gc.collect()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -113,7 +119,7 @@ class Base(unittest.TestCase):
         self.tk = tk.Tk()
         self.tk.withdraw()
         self.addCleanup(self.cleanup_tk)
-        self.app = Console(self.tk, field_backend.DEFAULT_SCENE)
+        self.app = self.console_class(self.tk, field_backend.DEFAULT_SCENE)
         self.panel = self.app.g1_panel
         self.ctl = self.panel.ctl
 
@@ -198,6 +204,8 @@ class TcpTests(Base):
                      "resolve_button", "next_button"):
             self.assertTrue(getattr(panel, name).instate(["disabled"]), name)
         self.assertTrue(panel.connect_button.instate(["!disabled"]))
+        # Flush the theme event only after checking the initial button state.
+        self.tk.update_idletasks()
 
     def test_happy_path_exact_goal16_single_send_and_log(self):
         self.connect()
@@ -609,6 +617,8 @@ class EntryTests(unittest.TestCase):
     def test_launcher_and_flag_select_tab_without_connecting(self):
         launcher = Path(nav.ROOT) / "启动619G1联调客户端.cmd"
         text = launcher.read_text(encoding="ascii")
+        self.assertIn(r"tools\start_619_console.cmd", text)
+        text += (Path(nav.ROOT) / "tools/start_619_console.cmd").read_text(encoding="ascii")
         self.assertIn("field-console --g1-619", text)
         for word in ("ssh", "scp", "start_619_linkup", "--send", "192.168."):
             self.assertNotIn(word, text)
@@ -619,6 +629,21 @@ class EntryTests(unittest.TestCase):
             root.update()
             self.assertEqual(root.nametowidget(app.tabs.select()), app.g1_panel)
             self.assertIsNone(app.g1_panel.ctl.client)
+            app.pick_button.invoke()
+            self.assertEqual(len(app.objects.get_children()), len(app.scene["nodes"]))
+            self.assertFalse(app.objects.selection())
+            sample = app.scene["metadata"].get("scene_id") == "synthetic_demo_not_for_robot"
+            name, ident = ("table", "1") if sample else ("massage chair", "5")
+            app.filter.set(name)
+            self.assertIn(ident, app.objects.get_children())
+            app.objects.selection_set(ident)
+            app.picker_apply.invoke()
+            self.assertIn(f"{name} (ID {ident})", app.instruction.get("1.0", "end-1c"))
+            if sample:
+                with self.assertRaisesRegex(ValueError, "合成示例"):
+                    app.g1_panel.connect()
+            self.assertIsNone(app.session)
+            self.assertIsNone(app.g1_panel.ctl.client)
         finally:
             for handle in root.tk.call("after", "info"):
                 root.tk.call("after", "cancel", handle)
@@ -628,7 +653,25 @@ class EntryTests(unittest.TestCase):
         try:
             app = Console(root, field_backend.DEFAULT_SCENE)
             root.update()
-            self.assertNotEqual(root.nametowidget(app.tabs.select()), app.g1_panel)
+            root.geometry("1080x740")
+            root.deiconify()
+            root.update()
+            self.assertEqual(len(app.task_panes.panes()), 2)
+            height = app.dialogue.history.winfo_height()
+            self.assertGreater(height, 150)
+            left = app.dialogue.history.winfo_width()
+            x, y = app.task_panes.sash_coord(0)
+            app.task_panes.sash_place(0, x+60, y)
+            root.update()
+            self.assertGreater(app.dialogue.history.winfo_width(), left+35)
+            self.assertTrue(app.instruction.winfo_ismapped())
+            self.assertTrue(app.tabs.winfo_ismapped())
+            self.assertEqual(root.nametowidget(app.tabs.select()), app.g1_panel)
+            self.assertEqual([app.tabs.tab(t, "text") for t in app.tabs.tabs()],
+                             ["导航与到达确认", "场景图与访问顺序", "导航轨迹与反馈",
+                              "桌面观察", "设置", "本次记录"])
+            self.assertEqual(app.submit_button.cget("text"), "运行任务")
+            self.assertIsNone(app.g1_panel.ctl.client)
         finally:
             for handle in root.tk.call("after", "info"):
                 root.tk.call("after", "cancel", handle)

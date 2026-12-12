@@ -44,16 +44,21 @@ class NavigationView(ttk.Frame):
         try:
             self.grid=Grid();self.renderer=Renderer(self.grid)
             self.empty=Evidence(self.grid)
+        except FileNotFoundError:
+            self.error = '未安装 619 现场导航栅格。公开源码仅提供合成场景。'
+            self.state.set(self.error)
         except Exception as exc:
             self.error=str(exc);self.state.set('地图读取失败：'+str(exc))
-        self.after(500,self.tick)
+        self._tick_id = self.after(500,self.tick)
 
     def new_evidence(self,prefix):
-        folder=ROOT/'outputs/real_scene_runs'/(prefix+datetime.now().strftime('%Y%m%d_%H%M%S_')+uuid.uuid4().hex[:8])
+        from . import field_backend
+        root = field_backend.ROOT if getattr(self.console, "task_workbench", False) else ROOT
+        folder=root/'outputs/real_scene_runs'/(prefix+datetime.now().strftime('%Y%m%d_%H%M%S_')+uuid.uuid4().hex[:8])
         return Evidence(self.grid,folder)
 
     def observe(self,row,run_dir=None):
-        if self.error or row.get('type') not in ('candidate_goals','dispatch_reserved','goal_accepted','goal_rejected','dispatch_rejected','planned_path','feedback','result','connection_lost','execution_state_unknown'):
+        if self.error or row.get('type') not in ('candidate_goals','dispatch_reserved','goal_accepted','goal_rejected','dispatch_rejected','planned_path','feedback','result','connection_lost','execution_state_unknown','visit_verification','surface_observation'):
             return
         if self.live is None:
             if row.get('type') in ('connection_lost','execution_state_unknown'):return
@@ -90,7 +95,7 @@ class NavigationView(ttk.Frame):
             self.cursor.set('导航图坐标 x=%.3f m, y=%.3f m；黑色标尺 = 1 m；不回填控制字段。'%(x,y))
 
     def open_replay(self):
-        path=filedialog.askopenfilename(title='选择 tcp_events.jsonl / events.jsonl / live_view 轨迹 NPZ',filetypes=[('导航记录','*.jsonl *.npz')])
+        path=filedialog.askopenfilename(title='选择 G1 调用日志、导航事件或轨迹 NPZ',filetypes=[('导航记录','*.jsonl *.npz')])
         if not path:return
         try:
             self.load_replay(Path(path))
@@ -113,7 +118,19 @@ class NavigationView(ttk.Frame):
             # Old per-run logs omitted the ID on dispatch_reserved. Associate only
             # when the entire source contains exactly one explicit request ID.
             ids={r['request_id'] for r in rows if r.get('request_id')}
+            approvals = {r['request_id']: r for r in rows
+                         if r.get('type') == 'v4_node_approved' and r.get('request_id')}
             for row in rows:
+                if row.get('type') == 'agent_call':
+                    rid = row.get('request_id')
+                    approval = approvals.get(rid, {})
+                    row = {'type': 'dispatch_reserved', 'request_id': rid,
+                           'coordinate_frame': row.get('coordinate_frame'),
+                           'received_utc': row.get('logged_utc'),
+                           'data': {'goal': row.get('goal16'), 'source_action_id': row.get('source_action_id'),
+                                    'target_element_id': approval.get('target_element_id')}}
+                elif row.get('type') == 'navigation_event' and isinstance(row.get('raw'), dict):
+                    row = {'received_utc': row.get('logged_utc'), **row['raw']}
                 if row.get('type')=='dispatch_reserved' and not row.get('request_id') and len(ids)==1:
                     row={**row,'request_id':next(iter(ids)), 'association':'legacy_single_request_log_inferred_not_in_original_row'}
                 e.consume(row,record=False)
@@ -159,7 +176,7 @@ class NavigationView(ttk.Frame):
                 self.live.save(Renderer(self.grid).render(self.live,self.full.get()),self.terminal_pending)
                 self.terminal_pending=False;self.live_dirty=False;self.last_save=time.monotonic()
             e=self.replay or self.live or self.empty
-            if self.dirty:
+            if self.dirty and self.winfo_ismapped():
                 width=max(300,min(1250,self.canvas.winfo_width()))
                 height=max(250,min(800,self.canvas.winfo_height()))
                 if self.renderer.grid is not e.grid or (self.renderer.w,self.renderer.h)!=(width,height):self.renderer=Renderer(e.grid,width,height)
@@ -179,7 +196,13 @@ class NavigationView(ttk.Frame):
             if e.directory:self.output.set('自动存档：'+str(e.directory))
         except Exception as exc:
             self.output.set('可视化错误（不改变控制状态）：'+str(exc))
-        finally:self.after(500,self.tick)
+        finally:self._tick_id = self.after(500,self.tick)
+
+    def destroy(self):
+        if self._tick_id is not None:
+            self.after_cancel(self._tick_id)
+            self._tick_id = None
+        super().destroy()
 
     def close(self):
         if self.live:self.live.save(Renderer(self.grid).render(self.live,self.full.get()))

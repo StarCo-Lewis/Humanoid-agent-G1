@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 from . import field_backend as files, v4_field_runner as runner, v4_field_bridge as bridge
+from . import api_planner
 
 FIELD_EXECUTIONS = ("field_manual", "field_g1_619")
 NO_ROOM_INDEX_GUIDE = (
@@ -25,7 +26,7 @@ def scope_summary(api):
 
 
 class V4Controls:
-    def build_v4(self):
+    def init_v4(self):
         self.engine = tk.StringVar(value="V4")
         self.v4_backend = tk.StringVar(value="local")
         self.v4_execution = tk.StringVar(value="simulated")
@@ -38,11 +39,14 @@ class V4Controls:
         self.v4_loaded = set()
         self.v4_transport_id = None
         self.running_execution = None
+
+    def build_v4(self):
+        self.init_v4()
         row = ttk.Frame(self)
         row.pack(fill="x")
         for label, var, choices in (
                 ("引擎", self.engine, ("V4", "legacy")),
-                ("规划", self.v4_backend, ("local", "WSL Qwen (paid)")),
+                ("规划", self.v4_backend, ("local", api_planner.PAID_PLANNER)),
                 ("执行", self.v4_execution, ("simulated", "field_manual", "field_g1_619"))):
             ttk.Label(row, text=label).pack(side="left")
             ttk.Combobox(row, textvariable=var, values=choices, state="readonly",
@@ -75,10 +79,10 @@ class V4Controls:
         ttk.Button(self, text="停止 V4 等待（不急停；已发送运动仍须现场停止）",
                    command=lambda: self.console.guarded(self.abandon_node)).pack(anchor="w")
 
-    def start_v4(self, navigation_mode):
+    def start_v4(self, navigation_mode, v5_route=None):
         from . import api_planner
         c = self.console
-        if self.busy or c.controls.active or c.controls.uncertain or c.controls.queue_running:
+        if self.busy or c.legacy_navigation_busy():
             raise ValueError("先结束当前规划或核对未决导航状态。")
         g1 = getattr(c, "g1_panel", None)
         if g1 is not None and g1.ctl.trip is not None:
@@ -90,32 +94,20 @@ class V4Controls:
         if paid:
             api_planner.validate_api(self.model.get(), self.url.get(), self.key.get())
             command = api_planner.launch_command(c.python.get(), self.distro.get().strip())
-            if not messagebox.askyesno("付费 V4 规划",
-                    "将用 WSL Qwen 逐节点调用模型，发送任务和场景信息并可能计费。\n"
-                    "执行模式：" + self.v4_execution.get() + "\n现场发送仍逐节点人工确认。继续？"):
+            if not messagebox.askyesno(
+                    f"V5 已知目标导航 · {api_planner.PLANNER_HOST} 千问" if v5_route
+                    else "付费 V4 规划",
+                    f"将用 {api_planner.PAID_PLANNER} 逐节点调用模型，发送任务和场景信息并可能计费。\n"
+                    "执行模式：" + self.v4_execution.get() + ("\n网线区按本次下令直发。继续？"
+                        if (v5_route or {}).get("cable_task_id") else "\n现场发送仍逐节点人工确认。继续？")):
                 return
         folder = runner.prepare(
-            c.scene, c.instruction.get("1.0", "end").strip(), navigation_mode,
+            c.scene, c.instruction.get("1.0", "end-1c"), navigation_mode,
             declared_single=self.single_scope.get(), overlay_path=self.overlay.get().strip(),
-            start_region=self.start_region.get().strip(), execution=self.v4_execution.get())
-        self.running_execution = self.v4_execution.get()
-        c.session, c.plan_seen, c.summary_seen = folder, None, None
-        c.loaded_plan_path, c.loaded_plan_hash = None, None
-        c.controls.reset_for_plan()
-        c.navigation_mode.set(navigation_mode)
-        self.manual_node, self.v4_transport_id = None, None
-        self.v4_loaded.clear()
-        if g1 is not None:
-            g1.unbind_v4()
-        self.observed_region.set("")
-        self.observed_ids.set("")
-        c.set_text(c.command_box, "由窗口后台运行 V4；不提交旧队列、不重复运行。")
-        c.set_text(c.plan_box, "V4 运行中 · " + self.v4_execution.get() + "\n" + str(folder))
-        self.busy = True
-        self.active_job = folder
-        self.button.configure(state="disabled")
-        self.state.set("V4 运行中；每节点写工程 JSON → 执行 → 独立观察 → 验证 → 记录尝试。")
-        c.status.set(self.state.get())
+            start_region=(c.continuation_start() if getattr(c, "continuing", False)
+                          else self.start_region.get().strip()), execution=self.v4_execution.get(),
+            v5_route=v5_route, cable_task_id=(v5_route or {}).get("cable_task_id"))
+        self.adopt_v4(folder, navigation_mode, self.v4_execution.get())
         config = None
         if paid:
             config = api_planner.config_for(folder, self.model.get(), self.url.get(),
@@ -143,6 +135,40 @@ class V4Controls:
                                  "message": message})
         threading.Thread(target=work, daemon=True).start()
 
+    def adopt_v4(self, folder, navigation_mode, execution):
+        """Make a prepared V4 folder the console's current task (Tk thread only).
+
+        Shared by the normal V4 start and by HUME rounds; the caller runs the task."""
+        c = self.console
+        g1 = getattr(c, "g1_panel", None)
+        if hasattr(c, "begin_visits"):
+            c.begin_visits(folder)
+        self.running_execution = execution
+        c.session, c.plan_seen, c.summary_seen = folder, None, None
+        c.loaded_plan_path, c.loaded_plan_hash = None, None
+        if hasattr(c, "controls"):
+            c.controls.reset_for_plan()
+        c.navigation_mode.set(navigation_mode)
+        self.manual_node, self.v4_transport_id = None, None
+        self.v4_loaded.clear()
+        if g1 is not None:
+            g1.unbind_v4()
+        self.observed_region.set("")
+        self.observed_ids.set("")
+        if hasattr(c, "command_box"):
+            c.set_text(c.command_box, "由窗口后台运行 V4；不提交旧队列、不重复运行。")
+        c.set_text(c.plan_box, "V4 运行中 · " + execution + "\n" + str(folder))
+        self.busy = True
+        self.active_job = folder
+        self.dispatch_claimed = False
+        self.button.configure(state="disabled")
+        if getattr(c, "task_workbench", False):
+            stage = "假设选点" if c.hume_panel.active() else "已知目标"
+            self.state.set(f"V5 · {stage}导航：V4 正在准备当前节点，等待人工批准。")
+        else:
+            self.state.set("V4 运行中；每节点写工程 JSON → 执行 → 独立观察 → 验证 → 记录尝试。")
+        c.status.set(self.state.get())
+
     def poll_v4_node(self):
         c = self.console
         if not self.busy or not c.session or not (c.session / "v4_job.json").exists():
@@ -155,7 +181,7 @@ class V4Controls:
         for path in sorted((c.session / "v4/nodes").glob("*/awaiting_approval.json")):
             directory = path.parent
             if directory.name not in self.v4_loaded:
-                if c.controls.active or c.controls.uncertain or (
+                if c.legacy_navigation_busy() or (
                         g1_mode and c.g1_panel.ctl.trip is not None):
                     return
                 node = files.read(directory / "engineering_plan.json")
@@ -168,7 +194,8 @@ class V4Controls:
                 if g1_mode:
                     # Only the G1 page may approve/send this node; no legacy plan is loaded.
                     c.g1_panel.bind_v4(c.session, directory, node)
-                    self.state.set(directory.name + "：到“619 G1”页核对站位并逐次批准单发。")
+                    if not job.get("cable_task_id"):
+                        self.state.set(directory.name + "：请核对站位并逐次批准单发。")
                 else:
                     c.loaded_plan_path = directory / "engineering_plan.json"
                     c.loaded_plan_hash = files.sha(c.loaded_plan_path)
@@ -206,20 +233,24 @@ class V4Controls:
 
     def claim_node_send(self, config):
         bridge.claim_send(self.console.session, self.manual_node, config)
+        self.dispatch_claimed = True
+        hume = getattr(self.console, "hume_panel", None)
+        if hume is not None and hume.search is not None:
+            hume.search.dispatch_claimed = True
 
-    def node_sent(self, request_id):
+    def node_sent(self, request_id, *, approved_pose=None):
         bridge.ensure_live(self.console.session, self.manual_node)
         self.v4_transport_id = request_id
         bridge.publish(bridge.channel(self.console.session, self.manual_node) / "sent.json",
-                       bridge.bound(self.manual_node, request_id=request_id))
+                       bridge.bound(self.manual_node, request_id=request_id, approved_pose_xy_yaw=approved_pose))
 
-    def abandon_node(self):
+    def abandon_node(self, reason="operator_stop_not_physical_stop"):
         folder = self.console.session
         if folder and self.running_execution in FIELD_EXECUTIONS:
             path = folder / "v4_stop.json"
             if not path.exists():
                 bridge.publish(path, {"session_id": folder.name,
-                                      "reason": "operator_stop_not_physical_stop"})
+                                      "reason": reason})
         if self.manual_node and self.console.session:
             bridge.abandon(self.console.session, self.manual_node)
 
@@ -245,9 +276,11 @@ class V4Controls:
     def finish_v4(self, row):
         c = self.console
         path = row["folder"] / "v4_summary.json"
+        outcome = {"stop": row.get("message") or "未取得本任务的有效摘要，执行结果未决。"}
         if path.exists():
             report = files.read(path)
             if runner.accepts_result(c.session, c.scene, report):
+                outcome = report
                 c.set_text(c.plan_box, runner.summary_text(report))
                 self.state.set("V4 " + report["execution"] + " · " + report["task_status"]
                                + "；尝试已记录，现场/模拟状态分开，摘要不可发送。")
@@ -264,3 +297,5 @@ class V4Controls:
         self.busy = False
         self.running_execution = None
         self.button.configure(state="normal")
+        if hasattr(c, "chat_finished"):
+            c.chat_finished(row["folder"], outcome)

@@ -12,6 +12,10 @@ from embodied_pipeline.tests.test_tcp_navigation import packet
 from embodied_pipeline.tests.test_multi_navigation import terminal
 
 
+from embodied_pipeline.ui.navigation_plot import DEFAULT_GRID
+
+
+@unittest.skipUnless(DEFAULT_GRID.is_file(), "Requires the site-only 619 occupancy grid")
 class ViewTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
@@ -59,6 +63,20 @@ class ViewTests(unittest.TestCase):
         e.consume({'type':'connection_lost'});self.assertIsNone(e.last_pose_time)
         e.consume(self.row(5));e.consume(self.row(6,'B'))
         self.assertEqual(len(set(e.segments)),3)
+
+    def test_idle_heartbeat_loss_preserves_arrived_goal_and_saved_outcome(self):
+        e = Evidence(self.grid, self.root/'idle-loss')
+        e.consume({'type':'dispatch_reserved', 'request_id':'A',
+                   'data':{'goal':{'g_x':1, 'g_y':2, 'g_yaw':0}}})
+        e.consume({'type':'result', 'request_id':'A', 'data':terminal(1,2,0)})
+        before = e.goals[0]['state']
+        saved = e.task_folders['A']/'outcome.json'
+        outcome_bytes = saved.read_bytes()
+        e.consume({'type':'connection_lost', 'request_id':'A',
+                   'data':{'reason':'Bridge heartbeat expired', 'execution_state_unknown':False}})
+        self.assertEqual(e.goals[0]['state'], before)
+        self.assertEqual(saved.read_bytes(), outcome_bytes)
+        self.assertIsNone(e.last_pose_time)
 
     def test_path_is_exact_observation_and_not_sent_as_a_command(self):
         e=Evidence(self.grid);p=[[0,0,0],[1,.5,.2]]
